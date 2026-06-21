@@ -1,0 +1,430 @@
+import DataService from './dataService.js';
+import { formatDateToString, calculateNextDueDate, shouldSkipDate, calculateAmortizationDetails } from './utils.js';
+import { BudgetManager } from './budgetManager.js';
+import { CategoryManager } from './categoryManager.js';
+import { ChangelogManager } from './changelog.js';
+import { QuickSelectManager } from './quickSelectManager.js';
+import { DebtManager } from './debtManager.js';
+import { LedgerManager } from './ledgerManager.js';
+import { PluginManager } from './pluginManager.js';
+import { SyncService } from './syncService.js';
+import { RewardService } from './rewardService.js';
+import { NotificationService } from './notificationService.js';
+import { ThemeManager } from './themeManager.js';
+import { Router } from './router.js';
+import { escapeHTML } from './utils.js';
+
+import { HomePage } from './pages/homePage.js';
+import { AddPage } from './pages/addPage.js';
+import { SettingsPage } from './pages/settingsPage.js';
+import { AccountsPage } from './pages/accountsPage.js';
+import { RecurringPage } from './pages/recurringPage.js';
+import { SyncSettingsPage } from './pages/syncSettingsPage.js';
+import { PluginsPage } from './pages/pluginsPage.js';
+import { RecordsPage } from './pages/recordsPage.js';
+import { StatsPage } from './pages/statsPage.js';
+import { DebtsPage } from './pages/debtsPage.js';
+import { ContactsPage } from './pages/contactsPage.js';
+import { LedgersPage } from './pages/ledgersPage.js';
+import { AmortizationsPage } from './pages/amortizationsPage.js';
+import { StorePage } from './pages/storePage.js';
+import { ThemesPage } from './pages/themesPage.js';
+import { ThemeStorePage } from './pages/themeStorePage.js';
+import { PrivacyPage } from './pages/privacyPage.js';
+import { LicensePage } from './pages/licensePage.js';
+
+class EasyAccountingApp {
+    constructor() {
+        this.dataService = new DataService();
+        this.categoryManager = new CategoryManager(this.dataService);
+        this.changelogManager = new ChangelogManager();
+        this.budgetManager = new BudgetManager(this.dataService, this.categoryManager);
+        this.quickSelectManager = new QuickSelectManager();
+        this.debtManager = new DebtManager(this.dataService);
+        this.ledgerManager = new LedgerManager(this.dataService, this);
+        this.pluginManager = new PluginManager(this.dataService, this);
+        this.syncService = new SyncService(this.dataService);
+        this.rewardService = new RewardService();
+        this.notificationService = new NotificationService(this.dataService);
+        this.themeManager = new ThemeManager(this.dataService);
+
+        this.appContainer = document.getElementById('app-container');
+
+        this.currentHash = null;
+        this.deferredInstallPrompt = null;
+
+        this.router = new Router(this);
+
+        // Catch the beforeinstallprompt event early, before any async init logic
+        window.addEventListener('beforeinstallprompt', (e) => {
+            // Prevent the mini-infobar from appearing on mobile
+            e.preventDefault();
+            // Stash the event so it can be triggered later.
+            this.deferredInstallPrompt = e;
+            // Update UI to notify the user they can install the PWA if they are on settings page
+            const installBtnContainer = document.getElementById('install-pwa-btn-container');
+            if (installBtnContainer) {
+                installBtnContainer.classList.remove('hidden');
+            }
+        });
+
+        this.init().catch(error => this.showStartupError(error));
+    }
+
+    async init() {
+        await this.dataService.init();
+        await this.themeManager.init(); // Initialize themes early
+        await this.categoryManager.init();
+        await this.budgetManager.loadBudget();
+        await this.ledgerManager.init();
+
+        const advancedModeSetting = await this.dataService.getSetting('advancedAccountModeEnabled');
+        this.advancedModeEnabled = !!advancedModeSetting?.value;
+        if (this.advancedModeEnabled) {
+            this.accounts = await this.dataService.getAccounts();
+        } else {
+            this.accounts = [];
+        }
+
+        this.registerServiceWorker();
+
+        // Hide install button if already in standalone mode
+        if (window.matchMedia('(display-mode: standalone)').matches) {
+            const installBtnContainer = document.getElementById('install-pwa-btn-container');
+            if (installBtnContainer) {
+                installBtnContainer.classList.add('hidden');
+            }
+        }
+
+        this.processRecurringTransactions();
+        this.processAmortizations();
+        
+        // Initialize plugins
+        await this.pluginManager.init();
+
+        // Connect DataService hooks to PluginManager & NotificationService
+        this.dataService.setHookProvider(async (hookName, payload) => {
+             if (hookName === 'afterAddRecord') {
+                 this.notificationService.handleRecordAdded();
+             }
+             return await this.pluginManager.triggerHook(hookName, payload);
+        });
+        
+        // Initialize sync service (restore saved tokens/settings)
+        await this.syncService.init();
+
+        // Initialize notification service
+        await this.notificationService.init();
+
+        // Setup sidebar ledger switcher
+        this.updateSidebarLedger();
+        const ledgerSwitcherBtn = document.getElementById('sidebar-ledger-switcher');
+        if (ledgerSwitcherBtn) {
+            ledgerSwitcherBtn.addEventListener('click', () => this.showLedgerSwitcherPopup());
+        }
+
+        // Setup sidebar version info
+        const sidebarVersionInfo = document.getElementById('sidebar-version-info');
+        if (sidebarVersionInfo) {
+            const latestVersion = this.changelogManager.getAllVersions()[0];
+            sidebarVersionInfo.textContent = `版本 v${latestVersion.version}`;
+        }
+
+        // Register Routes
+        this.router.register('home', new HomePage(this));
+        this.router.register('records', new RecordsPage(this));
+        this.router.register('add', new AddPage(this));
+        this.router.register('stats', new StatsPage(this));
+        this.router.register('settings', new SettingsPage(this));
+        this.router.register('accounts', new AccountsPage(this));
+        this.router.register('recurring', new RecurringPage(this));
+        this.router.register('debts', new DebtsPage(this));
+        this.router.register('contacts', new ContactsPage(this));
+        this.router.register('ledgers', new LedgersPage(this));
+        this.router.register('amortizations', new AmortizationsPage(this));
+        this.router.register('plugins', new PluginsPage(this));
+        this.router.register('store', new StorePage(this));
+        this.router.register('themes', new ThemesPage(this));
+        this.router.register('theme-store', new ThemeStorePage(this));
+        this.router.register('sync-settings', new SyncSettingsPage(this));
+        this.router.register('privacy', new PrivacyPage(this));
+        this.router.register('license', new LicensePage(this));
+
+        // Start Router
+        this.router.init();
+    }
+
+    showStartupError(error) {
+        console.error('App startup failed:', error);
+
+        if (!this.appContainer) return;
+
+        const message = error?.message || String(error || 'Unknown error');
+        this.appContainer.innerHTML = `
+            <main class="min-h-screen flex items-center justify-center p-6 pb-28 md:pb-6">
+                <section class="max-w-lg w-full bg-wabi-surface border border-wabi-border rounded-lg shadow-sm p-5">
+                    <h2 class="text-xl font-bold text-wabi-primary mb-2">載入失敗</h2>
+                    <p class="text-sm text-wabi-text-secondary mb-4">
+                        應用程式啟動時遇到錯誤。請先重新整理一次；如果還是一樣，下面這行錯誤可以用來追蹤原因。
+                    </p>
+                    <pre class="text-xs whitespace-pre-wrap break-words bg-wabi-bg border border-wabi-border rounded p-3 text-wabi-text-primary">${escapeHTML(message)}</pre>
+                </section>
+            </main>
+        `;
+    }
+
+    async processRecurringTransactions() {
+        const today = formatDateToString(new Date());
+        // 處理所有帳本的週期交易（不限當前帳本）
+        const recurringTxs = await this.dataService.getRecurringTransactions({ allLedgers: true });
+        let generatedCount = 0;
+        
+        for (const tx of recurringTxs) {
+            try {
+                let { nextDueDate } = tx;
+
+                let iterations = 0;
+                const MAX_ITERATIONS = 365; // 安全上限：避免無限迴圈
+
+                while (nextDueDate && nextDueDate <= today && iterations < MAX_ITERATIONS) {
+                    iterations++;
+                    const dateToCheck = new Date(nextDueDate);
+
+                    // Check if the date should be skipped
+                    if (shouldSkipDate(dateToCheck, tx.skipRules)) {
+                        // If skipped, just advance the date and continue the loop
+                        nextDueDate = calculateNextDueDate(nextDueDate, tx.frequency, tx.interval);
+                        continue;
+                    }
+
+                    // Generate a new record for this due date（帶上正確的 ledgerId）
+                    const newRecord = {
+                        type: tx.type,
+                        amount: tx.amount,
+                        category: tx.category,
+                        description: tx.description,
+                        date: nextDueDate,
+                        accountId: tx.accountId,
+                        ledgerId: tx.ledgerId,
+                    };
+                    await this.dataService.addRecord(newRecord);
+                    generatedCount++;
+
+                    // Calculate the next due date for the next iteration
+                    nextDueDate = calculateNextDueDate(nextDueDate, tx.frequency, tx.interval);
+                }
+
+                if (iterations >= MAX_ITERATIONS) {
+                    console.warn(`週期交易「${tx.description}」迭代次數超過上限 (${MAX_ITERATIONS})，已中止`);
+                }
+
+                // Update the recurring transaction with the final new due date
+                if (nextDueDate !== tx.nextDueDate) {
+                    await this.dataService.updateRecurringTransaction(tx.id, { nextDueDate });
+                }
+            } catch (error) {
+                console.error(`處理週期交易「${tx.description || '(無名稱)'}」失敗，跳過並繼續:`, error);
+            }
+        }
+
+        return generatedCount;
+    }
+
+    // ==================== 攤提/分期自動記帳 ====================
+    async processAmortizations() {
+        const today = formatDateToString(new Date());
+        const items = await this.dataService.getAmortizations({ allLedgers: true });
+
+        for (const item of items) {
+            try {
+                if (item.status !== 'active') continue;
+
+                let { nextDueDate, completedPeriods } = item;
+                let iterations = 0;
+                const MAX_ITERATIONS = 365;
+
+                while (nextDueDate && nextDueDate <= today && completedPeriods < item.periods && iterations < MAX_ITERATIONS) {
+                    iterations++;
+
+                    // 處理最後一期的差額
+                    let generateAmount = item.amountPerPeriod;
+                    if (completedPeriods === item.periods - 1 && item.periods > 1) {
+                        const principal = Math.max(0, item.totalAmount - (item.downPayment || 0));
+                        const { exactTotalToPay } = calculateAmortizationDetails(
+                            principal, 
+                            item.periods, 
+                            item.interestRate || 0, 
+                            item.frequency, 
+                            item.decimalStrategy || 'round'
+                        );
+                        
+                        const historyRecords = await this.dataService.getRecords({ amortizationId: item.id, allLedgers: true });
+                        const actualPaidSoFar = historyRecords.reduce((sum, r) => sum + r.amount, 0);
+                        const remaining = exactTotalToPay - actualPaidSoFar;
+                        
+                        if (item.decimalStrategy === 'keep') {
+                            generateAmount = Math.max(0, Math.round(remaining * 100) / 100);
+                        } else {
+                            generateAmount = Math.max(0, Math.round(remaining));
+                        }
+                    }
+
+                    // 產生一筆記帳紀錄
+                    if (generateAmount > 0) {
+                        const newRecord = {
+                            type: item.recordType || 'expense',
+                            amount: generateAmount,
+                            category: item.category,
+                            description: `${item.name} (第 ${completedPeriods + 1}/${item.periods} 期)`,
+                            date: nextDueDate,
+                            accountId: item.accountId || undefined,
+                            ledgerId: item.ledgerId,
+                            amortizationId: item.id, // 標記關聯 ID
+                        };
+
+                        await this.dataService.addRecord(newRecord, true); // skipLog = true 以避免洗版
+                    }
+                    
+                    completedPeriods++;
+
+                    // 計算下一期日期
+                    nextDueDate = calculateNextDueDate(nextDueDate, item.frequency, 1);
+                }
+
+                // 更新攤提狀態
+                if (completedPeriods !== item.completedPeriods || nextDueDate !== item.nextDueDate) {
+                    const updates = { completedPeriods, nextDueDate };
+                    if (completedPeriods >= item.periods) {
+                        updates.status = 'completed';
+                    }
+                    await this.dataService.updateAmortization(item.id, updates);
+                }
+            } catch (error) {
+                console.error(`處理攤提「${item.name || '(無名稱)'}」失敗，跳過並繼續:`, error);
+            }
+        }
+    }
+
+    async registerServiceWorker() {
+        if ('serviceWorker' in navigator) {
+            try {
+                const registration = await navigator.serviceWorker.register('/serviceWorker.js');
+                console.log('Service Worker registered');
+
+                // Listen for controller change to reload the page
+                let refreshing = false;
+                navigator.serviceWorker.addEventListener('controllerchange', () => {
+                    if (refreshing) return;
+                    refreshing = true;
+                    window.location.reload();
+                });
+
+                registration.addEventListener('updatefound', () => {
+                    const newWorker = registration.installing;
+                    newWorker.addEventListener('statechange', () => {
+                        if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                            // Show update notification via SettingsPage helper if possible,
+                            // or just ignore here as SettingsPage handles manual check.
+                            // The original code called this.showUpdateAvailable(registration)
+                            // which was in main.js. I moved it to SettingsPage.
+                            // If we want auto-notification, we might need a global toast or something.
+                            // For now, I'll omit it or implement a simple toast.
+                            console.log('New content is available; please refresh.');
+                        }
+                    });
+                });
+            } catch (error) {
+                console.error('Service Worker registration failed:', error);
+            }
+        }
+    }
+
+    // ==================== 帳本切換器 ====================
+
+    /** 更新側邊欄帳本顯示 */
+    updateSidebarLedger() {
+        const ledger = this.ledgerManager.getActiveLedger();
+        if (!ledger) return;
+        const iconEl = document.getElementById('sidebar-ledger-icon');
+        const nameEl = document.getElementById('sidebar-ledger-name');
+        if (iconEl) {
+            // Check if there is an active theme applied. If there is, let CSS variables or theme icons handle it
+            // if we are using specific CSS classes. Alternatively, since Ledger color is an entity property,
+            // we should just apply the entity color. Wait, if we are in dark mode, hardcoded colors might clash,
+            // but the user's issue was "Sidebar background color didn't revert/adjust properly".
+            // Let's ensure we use the entity's ledger color, but we don't mess with the rest of the sidebar's CSS.
+            iconEl.style.backgroundColor = ledger.color || '#334A52';
+            const safeIcon = /^fa-(solid|regular|brands)\s+\S+$/.test(ledger.icon) ? ledger.icon : 'fa-solid fa-book';
+            iconEl.innerHTML = `<i class="${safeIcon}"></i>`;
+        }
+        if (nameEl) nameEl.textContent = ledger.name;
+    }
+
+    /** 顯示帳本切換彈窗 */
+    showLedgerSwitcherPopup() {
+        // 移除已存在的彈窗
+        document.getElementById('ledger-switcher-popup')?.remove();
+
+        const ledgers = this.ledgerManager.getAllLedgers();
+        const activeLedgerId = this.dataService.activeLedgerId;
+
+        const popup = document.createElement('div');
+        popup.id = 'ledger-switcher-popup';
+        popup.className = 'fixed inset-0 z-50 flex items-center justify-center p-4 bg-black bg-opacity-50 backdrop-blur-[2px]';
+        popup.innerHTML = `
+            <div class="bg-wabi-bg rounded-xl max-w-xs w-full shadow-xl overflow-hidden">
+                <div class="flex items-center justify-between px-4 py-3 border-b border-wabi-border">
+                    <h3 class="font-bold text-wabi-primary">切換帳本</h3>
+                    <button id="close-ledger-popup" class="text-wabi-text-secondary hover:text-wabi-primary p-1">
+                        <i class="fa-solid fa-xmark text-lg"></i>
+                    </button>
+                </div>
+                <div class="max-h-64 overflow-y-auto p-2 space-y-1">
+                    ${ledgers.map(l => `
+                        <button class="ledger-switch-item w-full flex items-center gap-3 px-3 py-2.5 rounded-lg transition-colors
+                            ${l.id === activeLedgerId ? 'bg-wabi-primary/10 border border-wabi-primary/30' : 'hover:bg-wabi-bg border border-transparent'}"
+                            data-id="${l.id}">
+                            <div class="flex items-center justify-center rounded-lg text-white shrink-0 size-9 text-sm shadow-sm" style="background-color: ${l.color || '#334A52'}">
+                                <i class="${l.icon || 'fa-solid fa-book'}"></i>
+                            </div>
+                            <div class="flex-1 min-w-0 text-left flex flex-col justify-center">
+                                <div class="flex items-center gap-1.5">
+                                    <span class="text-sm font-medium text-wabi-text-primary truncate">${escapeHTML(l.name)}</span>
+                                    ${l.isShared || l.type === 'shared' ? '<span class="text-[10px] px-1.5 py-0.5 bg-blue-50 text-blue-600 border border-blue-100 rounded flex items-center shrink-0" title="共用帳本"><i class="fa-solid fa-users mr-1"></i>共用</span>' : ''}
+                                </div>
+                            </div>
+                            ${l.id === activeLedgerId ? '<i class="fa-solid fa-check text-wabi-primary text-sm shrink-0"></i>' : ''}
+                        </button>
+                    `).join('')}
+                </div>
+                <div class="border-t border-wabi-border p-2">
+                    <a href="#ledgers" id="manage-ledgers-link" class="flex items-center justify-center gap-2 py-2 text-sm text-wabi-primary hover:bg-wabi-primary/5 rounded-lg transition-colors">
+                        <i class="fa-solid fa-gear text-xs"></i> 管理帳本
+                    </a>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(popup);
+
+        // 關閉
+        const close = () => popup.remove();
+        popup.querySelector('#close-ledger-popup').addEventListener('click', close);
+        popup.addEventListener('click', (e) => { if (e.target === popup) close(); });
+        popup.querySelector('#manage-ledgers-link').addEventListener('click', close);
+
+        // 切換帳本
+        popup.querySelectorAll('.ledger-switch-item').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const id = parseInt(btn.dataset.id);
+                if (id === activeLedgerId) { close(); return; }
+                close();
+                await this.ledgerManager.switchLedger(id);
+                this.updateSidebarLedger();
+            });
+        });
+    }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    window.app = new EasyAccountingApp();
+});
